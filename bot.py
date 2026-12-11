@@ -1,4 +1,6 @@
+
 import asyncio
+import html
 import io
 import logging
 import os
@@ -6,10 +8,12 @@ import re
 import sqlite3
 import tempfile
 import zipfile
+
 from datetime import datetime, timezone
 from pathlib import Path
 
 import aiohttp
+
 from aiogram import Bot, Dispatcher, F, Router, types
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -29,6 +33,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing")
 
+
 MAX_STICKERS = max(1, int(os.getenv("MAX_STICKERS", "200")))
 CONCURRENCY = max(1, min(int(os.getenv("CONCURRENCY", "4")), 8))
 MAX_ZIP_MB = max(1, int(os.getenv("MAX_ZIP_MB", "48")))
@@ -38,6 +43,7 @@ DB_PATH = os.getenv(
     str(Path(tempfile.gettempdir()) / "sticker_bot.db"),
 )
 
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -45,9 +51,12 @@ logging.basicConfig(
 
 log = logging.getLogger("sticker-bot")
 
+
 bot = Bot(
     BOT_TOKEN,
-    default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    default=DefaultBotProperties(
+        parse_mode=ParseMode.HTML
+    ),
 )
 
 dp = Dispatcher()
@@ -61,9 +70,14 @@ chat_workers = {}
 pending_repeats = {}
 
 
+# --------------------------------------------------
+# DATABASE
+# --------------------------------------------------
+
 def init_db():
     with sqlite3.connect(DB_PATH, timeout=30) as conn:
         conn.execute("PRAGMA journal_mode=WAL")
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS conversions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -83,8 +97,15 @@ def save_history(user_id, chat_id, name, total, converted, failed):
         conn.execute(
             """
             INSERT INTO conversions
-            (user_id, chat_id, sticker_set_name,
-             sticker_count, converted, failed, created_at)
+            (
+                user_id,
+                chat_id,
+                sticker_set_name,
+                sticker_count,
+                converted,
+                failed,
+                created_at
+            )
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
@@ -106,15 +127,26 @@ def get_history(user_id, name):
             SELECT sticker_count, converted, created_at
             FROM conversions
             WHERE user_id = ? AND sticker_set_name = ?
-            ORDER BY id DESC LIMIT 1
+            ORDER BY id DESC
+            LIMIT 1
             """,
             (user_id, name),
         ).fetchone()
 
 
+# --------------------------------------------------
+# HELPERS
+# --------------------------------------------------
+
 def safe_name(value, fallback="sticker_pack"):
-    value = re.sub(r"[^A-Za-z0-9_.@-]+", "_", str(value))
+    value = re.sub(
+        r"[^A-Za-z0-9_.@-]+",
+        "_",
+        str(value),
+    )
+
     value = value.strip("._")
+
     return value[:80] or fallback
 
 
@@ -129,7 +161,11 @@ def extract_pack_name(text):
     if match:
         return match.group(1)
 
-    if text and not text.startswith("/") and not any(c.isspace() for c in text):
+    if (
+        text
+        and not text.startswith("/")
+        and not any(char.isspace() for char in text)
+    ):
         return text
 
     return None
@@ -151,15 +187,25 @@ async def telegram_api(session, method, payload):
 
 
 async def download_file(session, file_path):
-    url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
+    url = (
+        f"https://api.telegram.org/file/"
+        f"bot{BOT_TOKEN}/{file_path}"
+    )
 
     async with session.get(url) as response:
         response.raise_for_status()
         return await response.read()
 
 
+# --------------------------------------------------
+# CONVERT ONE STICKER
+# --------------------------------------------------
+
 async def convert_one(session, sticker, index, semaphore):
-    unique_id = sticker.get("file_unique_id") or f"sticker_{index}"
+    unique_id = (
+        sticker.get("file_unique_id")
+        or f"sticker_{index}"
+    )
 
     async with semaphore:
         try:
@@ -175,14 +221,20 @@ async def convert_one(session, sticker, index, semaphore):
             )
 
             file_path = file_info["file_path"]
-            file_bytes = await download_file(session, file_path)
+
+            file_bytes = await download_file(
+                session,
+                file_path,
+            )
 
             lower_path = file_path.lower()
 
             if sticker.get("is_video") or lower_path.endswith(".webm"):
                 extension = "webm"
+
             elif sticker.get("is_animated") or lower_path.endswith(".tgs"):
                 extension = "tgs"
+
             else:
                 extension = "webp"
 
@@ -196,12 +248,32 @@ async def convert_one(session, sticker, index, semaphore):
             if not gif_data or not json_data:
                 raise ValueError("Converter returned empty output")
 
-            return index, unique_id, gif_data, json_data, None
+            return (
+                index,
+                unique_id,
+                gif_data,
+                json_data,
+                None,
+            )
 
         except Exception as exc:
-            log.exception("Sticker conversion failed: %s", unique_id)
-            return index, unique_id, None, None, str(exc)
+            log.exception(
+                "Sticker conversion failed: %s",
+                unique_id,
+            )
 
+            return (
+                index,
+                unique_id,
+                None,
+                None,
+                str(exc),
+            )
+
+
+# --------------------------------------------------
+# PROCESS STICKER PACK
+# --------------------------------------------------
 
 async def process_pack(chat_id, job):
     message = job["message"]
@@ -210,7 +282,7 @@ async def process_pack(chat_id, job):
 
     status = await bot.send_message(
         chat_id,
-        f"🔎 جاري جلب الحزمة <code>{name}</code>...",
+        f"🔎 جاري جلب الحزمة <code>{html.escape(name)}</code>...",
     )
 
     timeout = aiohttp.ClientTimeout(
@@ -252,7 +324,7 @@ async def process_pack(chat_id, job):
             total = len(stickers)
 
             await status.edit_text(
-                f"📦 <b>{title}</b>\n"
+                f"📦 <b>{html.escape(title)}</b>\n"
                 f"عدد الملصقات: {total}\n"
                 "⚙️ جاري التحميل والتحويل بالتوازي..."
             )
@@ -285,9 +357,10 @@ async def process_pack(chat_id, job):
                     if completed % 5 == 0 or completed == total:
                         try:
                             await status.edit_text(
-                                f"📦 <b>{title}</b>\n"
+                                f"📦 <b>{html.escape(title)}</b>\n"
                                 f"⚙️ التقدم: {completed}/{total}\n"
-                                f"✅ ناجح: {successful} | ❌ فاشل: {failed}"
+                                f"✅ ناجح: {successful} | "
+                                f"❌ فاشل: {failed}"
                             )
                         except Exception:
                             pass
@@ -303,12 +376,15 @@ async def process_pack(chat_id, job):
 
             if successful == 0:
                 await status.edit_text(
-                    "❌ لم ينجح تحويل أي ملصق. راجع سجلات Hostless."
+                    "❌ لم ينجح تحويل أي ملصق. "
+                    "راجع سجلات Hostless."
                 )
                 return
 
             root = safe_name(name)
             zip_buffer = io.BytesIO()
+
+            used_folders = set()
 
             with zipfile.ZipFile(
                 zip_buffer,
@@ -316,7 +392,14 @@ async def process_pack(chat_id, job):
                 compression=zipfile.ZIP_DEFLATED,
             ) as archive:
 
-                for index, unique_id, gif_data, json_data, error in results:
+                for (
+                    index,
+                    unique_id,
+                    gif_data,
+                    json_data,
+                    error,
+                ) in results:
+
                     if error is not None:
                         continue
 
@@ -324,6 +407,11 @@ async def process_pack(chat_id, job):
                         unique_id,
                         f"sticker_{index}",
                     )
+
+                    if folder in used_folders:
+                        folder = f"{folder}_{index}"
+
+                    used_folders.add(folder)
 
                     archive.writestr(
                         f"{root}/{folder}/{folder}.gif",
@@ -339,7 +427,8 @@ async def process_pack(chat_id, job):
 
             if len(zip_data) > MAX_ZIP_MB * 1024 * 1024:
                 await status.edit_text(
-                    f"❌ حجم ملف ZIP تجاوز الحد المحدد ({MAX_ZIP_MB} MB)."
+                    f"❌ حجم ملف ZIP تجاوز الحد المحدد "
+                    f"({MAX_ZIP_MB} MB)."
                 )
                 return
 
@@ -355,7 +444,7 @@ async def process_pack(chat_id, job):
             await message.reply_document(
                 document=document,
                 caption=(
-                    f"📦 <b>{title}</b>\n"
+                    f"📦 <b>{html.escape(title)}</b>\n"
                     f"✅ ناجح: {successful}\n"
                     f"❌ فاشل: {failed}\n"
                     "كل ملصق داخل مجلد مستقل يحتوي GIF وJSON."
@@ -384,15 +473,22 @@ async def process_pack(chat_id, job):
             )
 
     except Exception as exc:
-        log.exception("Pack processing failed: %s", name)
+        log.exception(
+            "Pack processing failed: %s",
+            name,
+        )
 
         try:
             await status.edit_text(
-                f"❌ حدث خطأ: {str(exc)[:500]}"
+                f"❌ حدث خطأ: {html.escape(str(exc)[:500])}"
             )
         except Exception:
             pass
 
+
+# --------------------------------------------------
+# QUEUE
+# --------------------------------------------------
 
 def get_queue(chat_id):
     if chat_id not in chat_queues:
@@ -411,7 +507,10 @@ async def chat_worker(chat_id):
             await process_pack(chat_id, job)
 
         except Exception:
-            log.exception("Chat worker failed: %s", chat_id)
+            log.exception(
+                "Chat worker failed: %s",
+                chat_id,
+            )
 
         finally:
             queue.task_done()
@@ -448,6 +547,10 @@ async def enqueue(message, name, user_id, chat_id):
             "✅ تم استلام طلبك، سيبدأ التحويل الآن."
         )
 
+
+# --------------------------------------------------
+# COMMANDS
+# --------------------------------------------------
 
 @router.message(CommandStart())
 async def start_handler(message: Message):
@@ -498,13 +601,20 @@ async def handle_text(message: Message):
         )
 
         sent = await message.reply(
-            f"سبق تحويل الحزمة <code>{name}</code> بتاريخ {created[:10]}.\n"
+            f"سبق تحويل الحزمة <code>{html.escape(name)}</code> "
+            f"بتاريخ {created[:10]}.\n"
             f"النتيجة السابقة: {converted}/{count}\n"
             "هل تريد تحويلها مرة أخرى؟",
             reply_markup=keyboard,
         )
 
-        pending_repeats[sent.message_id] = name
+        pending_repeats[sent.message_id] = {
+            "message": message,
+            "name": name,
+            "user_id": user_id,
+            "chat_id": message.chat.id,
+        }
+
         return
 
     await enqueue(
@@ -514,6 +624,10 @@ async def handle_text(message: Message):
         message.chat.id,
     )
 
+
+# --------------------------------------------------
+# CALLBACKS
+# --------------------------------------------------
 
 @router.callback_query(F.data == "cancel")
 async def cancel_callback(callback: types.CallbackQuery):
@@ -531,14 +645,21 @@ async def cancel_callback(callback: types.CallbackQuery):
 
 @router.callback_query(F.data == "again")
 async def again_callback(callback: types.CallbackQuery):
-    name = pending_repeats.pop(
+    data = pending_repeats.pop(
         callback.message.message_id,
         None,
     )
 
-    if not name:
+    if not data:
         await callback.answer(
             "انتهت صلاحية الطلب. أرسل رابط الحزمة مجددًا.",
+            show_alert=True,
+        )
+        return
+
+    if callback.from_user.id != data["user_id"]:
+        await callback.answer(
+            "هذا الطلب ليس لك.",
             show_alert=True,
         )
         return
@@ -550,12 +671,16 @@ async def again_callback(callback: types.CallbackQuery):
     )
 
     await enqueue(
-        callback.message,
-        name,
-        callback.from_user.id,
-        callback.message.chat.id,
+        data["message"],
+        data["name"],
+        data["user_id"],
+        data["chat_id"],
     )
 
+
+# --------------------------------------------------
+# START
+# --------------------------------------------------
 
 async def main():
     init_db()
