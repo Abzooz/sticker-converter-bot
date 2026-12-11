@@ -1,4 +1,3 @@
-
 import asyncio
 import html
 import io
@@ -19,7 +18,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import CommandStart
 from aiogram.types import (
-    BufferedInputFile,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -367,38 +366,43 @@ async def process_pack(chat_id, job):
 
                 return result
 
-            results = await asyncio.gather(
-                *[
-                    tracked(sticker, index)
+            root = safe_name(name)
+            used_folders = set()
+            limit_bytes = MAX_ZIP_MB * 1024 * 1024
+
+            zip_parts = []
+            archive = None
+            part_size = 0
+
+            def _open_part():
+                nonlocal archive, part_size
+
+                fd, path = tempfile.mkstemp(suffix=".zip")
+                os.close(fd)
+                zip_parts.append(path)
+                archive = zipfile.ZipFile(
+                    path,
+                    mode="w",
+                    compression=zipfile.ZIP_DEFLATED,
+                )
+                part_size = 0
+
+            try:
+                _open_part()
+
+                tasks = [
+                    asyncio.create_task(tracked(sticker, index))
                     for index, sticker in enumerate(stickers, 1)
                 ]
-            )
 
-            if successful == 0:
-                await status.edit_text(
-                    "❌ لم ينجح تحويل أي ملصق. "
-                    "راجع سجلات Hostless."
-                )
-                return
-
-            root = safe_name(name)
-            zip_buffer = io.BytesIO()
-
-            used_folders = set()
-
-            with zipfile.ZipFile(
-                zip_buffer,
-                mode="w",
-                compression=zipfile.ZIP_DEFLATED,
-            ) as archive:
-
-                for (
-                    index,
-                    unique_id,
-                    gif_data,
-                    json_data,
-                    error,
-                ) in results:
+                for done_task in asyncio.as_completed(tasks):
+                    (
+                        index,
+                        unique_id,
+                        gif_data,
+                        json_data,
+                        error,
+                    ) = await done_task
 
                     if error is not None:
                         continue
@@ -413,6 +417,12 @@ async def process_pack(chat_id, job):
 
                     used_folders.add(folder)
 
+                    entry_size = len(gif_data) + len(json_data)
+
+                    if part_size > 0 and part_size + entry_size > limit_bytes:
+                        archive.close()
+                        _open_part()
+
                     archive.writestr(
                         f"{root}/{folder}/{folder}.gif",
                         gif_data,
@@ -423,33 +433,63 @@ async def process_pack(chat_id, job):
                         json_data,
                     )
 
-            zip_data = zip_buffer.getvalue()
+                    part_size += entry_size
 
-            if len(zip_data) > MAX_ZIP_MB * 1024 * 1024:
+                    del gif_data, json_data
+
+                archive.close()
+                archive = None
+
+                if successful == 0:
+                    await status.edit_text(
+                        "❌ لم ينجح تحويل أي ملصق. "
+                        "راجع سجلات Hostless."
+                    )
+                    return
+
                 await status.edit_text(
-                    f"❌ حجم ملف ZIP تجاوز الحد المحدد "
-                    f"({MAX_ZIP_MB} MB)."
+                    "📤 انتهى التحويل، جاري إرسال الملفات..."
                 )
-                return
 
-            await status.edit_text(
-                "📤 انتهى التحويل، جاري إرسال الملف..."
-            )
+                total_parts = len(zip_parts)
 
-            document = BufferedInputFile(
-                zip_data,
-                filename=f"{root}.zip",
-            )
+                for part_index, part_path in enumerate(zip_parts, 1):
+                    part_name = (
+                        f"{root}.zip"
+                        if total_parts == 1
+                        else f"{root}_part{part_index}.zip"
+                    )
 
-            await message.reply_document(
-                document=document,
-                caption=(
-                    f"📦 <b>{html.escape(title)}</b>\n"
-                    f"✅ ناجح: {successful}\n"
-                    f"❌ فاشل: {failed}\n"
-                    "كل ملصق داخل مجلد مستقل يحتوي GIF وJSON."
-                ),
-            )
+                    caption = (
+                        f"📦 <b>{html.escape(title)}</b>\n"
+                        f"✅ ناجح: {successful}\n"
+                        f"❌ فاشل: {failed}\n"
+                        "كل ملصق داخل مجلد مستقل يحتوي GIF وJSON."
+                    )
+
+                    if total_parts > 1:
+                        caption += f"\n📁 الجزء {part_index} من {total_parts}"
+
+                    await message.reply_document(
+                        document=FSInputFile(
+                            part_path,
+                            filename=part_name,
+                        ),
+                        caption=caption,
+                    )
+
+            finally:
+                try:
+                    if archive is not None:
+                        archive.close()
+                except Exception:
+                    pass
+
+                for part_path in zip_parts:
+                    try:
+                        os.unlink(part_path)
+                    except OSError:
+                        pass
 
             try:
                 await status.delete()
@@ -679,6 +719,35 @@ async def again_callback(callback: types.CallbackQuery):
 
 
 # --------------------------------------------------
+# HEALTH SERVER (for PaaS health checks)
+# --------------------------------------------------
+
+async def _run_health_server():
+    try:
+        from aiohttp import web
+
+        async def health(_request):
+            return web.Response(text="OK")
+
+        app = web.Application()
+        app.router.add_get("/", health)
+        app.router.add_get("/health", health)
+
+        port = int(os.getenv("PORT", "8080"))
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "0.0.0.0", port)
+        await site.start()
+        log.info("Health server listening on port %s", port)
+        await asyncio.Event().wait()
+    except Exception as exc:
+        log.warning(
+            "Health server failed to start (bot will continue): %s",
+            exc,
+        )
+
+
+# --------------------------------------------------
 # START
 # --------------------------------------------------
 
@@ -690,6 +759,8 @@ async def main():
         CONCURRENCY,
         MAX_STICKERS,
     )
+
+    asyncio.create_task(_run_health_server())
 
     await dp.start_polling(bot)
 
