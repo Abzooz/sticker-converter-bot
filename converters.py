@@ -1,12 +1,12 @@
 
 """
 Sticker converters:
-TGS  -> animated GIF + original Lottie JSON
-WEBP -> GIF + Lottie JSON
-WEBM -> GIF using FFmpeg + Lottie JSON
+TGS  -> animated GIF + original animated Lottie JSON
+WEBP -> animated GIF + animated Lottie JSON
+WEBM -> animated GIF + animated Lottie JSON
 
-The JSON generated for raster images contains the first frame
-as an embedded image. It does not recreate their full animation.
+Raster animations are represented in Lottie as embedded PNG
+image assets displayed in sequence using layer in/out points.
 """
 
 import base64
@@ -24,11 +24,14 @@ from PIL import Image, ImageSequence
 
 log = logging.getLogger("sticker-bot.converters")
 
+FPS = 30
+VIDEO_FPS = 15
+MAX_VIDEO_SIZE = 512
+
 
 class StickerConverter:
 
     def convert(self, file_bytes, ext, unique_id):
-
         ext = ext.lower().lstrip(".")
 
         if ext == "tgs":
@@ -42,27 +45,21 @@ class StickerConverter:
 
         raise ValueError(f"Unsupported format: {ext}")
 
-    # TGS
+    # --------------------------------------------------
+    # TGS: preserve original Lottie JSON and render GIF
+    # --------------------------------------------------
+
     def _convert_tgs(self, file_bytes, unique_id):
-
         raw_json = gzip.decompress(file_bytes)
-
-        lottie_data = json.loads(
-            raw_json.decode("utf-8")
-        )
+        lottie_data = json.loads(raw_json.decode("utf-8"))
 
         lottie_data.setdefault("nm", unique_id)
 
-        json_bytes = json.dumps(
-            lottie_data,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        json_bytes = self._json_bytes(lottie_data)
 
         from rlottie_python import LottieAnimation
 
         with tempfile.TemporaryDirectory() as tmp:
-
             source = Path(tmp) / "sticker.tgs"
             target = Path(tmp) / "sticker.gif"
 
@@ -74,72 +71,71 @@ class StickerConverter:
 
             animation.save_animation(
                 str(target),
-                fps=30,
+                fps=FPS,
             )
 
-            if not target.exists():
+            if not target.exists() or target.stat().st_size == 0:
                 raise RuntimeError("TGS GIF rendering failed")
 
             gif_bytes = target.read_bytes()
 
         return gif_bytes, json_bytes
 
-    # WEBP
+    # --------------------------------------------------
+    # Animated WEBP
+    # --------------------------------------------------
+
     def _convert_webp(self, file_bytes, unique_id):
+        frames = []
+        durations = []
 
         with Image.open(io.BytesIO(file_bytes)) as source:
-
-            frames = []
-            durations = []
+            default_duration = int(source.info.get("duration", 100))
 
             for frame in ImageSequence.Iterator(source):
+                frames.append(frame.convert("RGBA").copy())
 
-                frames.append(
-                    frame.convert("RGBA").copy()
+                duration = int(
+                    frame.info.get("duration", default_duration)
                 )
 
-                durations.append(
-                    max(
-                        20,
-                        int(
-                            frame.info.get(
-                                "duration",
-                                source.info.get("duration", 100),
-                            )
-                        ),
-                    )
-                )
+                durations.append(max(20, duration))
 
-            if not frames:
-                raise ValueError("WEBP contains no frames")
+        if not frames:
+            raise ValueError("WEBP contains no frames")
 
-            gif_bytes = self._frames_to_gif(
-                frames,
-                durations,
-            )
+        gif_bytes = self._frames_to_gif(frames, durations)
 
-            lottie_data = self._image_to_lottie(
-                frames[0],
-                unique_id,
-            )
+        lottie_data = self._frames_to_lottie(
+            frames,
+            durations,
+            unique_id,
+        )
 
-        json_bytes = self._json_bytes(lottie_data)
+        return gif_bytes, self._json_bytes(lottie_data)
 
-        return gif_bytes, json_bytes
+    # --------------------------------------------------
+    # WEBM video
+    # --------------------------------------------------
 
-    # WEBM
     def _convert_webm(self, file_bytes, unique_id):
-
         if not shutil.which("ffmpeg"):
             raise RuntimeError("FFmpeg is not installed")
 
         with tempfile.TemporaryDirectory() as tmp:
-
             source = Path(tmp) / "input.webm"
-            target = Path(tmp) / "output.gif"
-            first_frame = Path(tmp) / "first.png"
+            frame_pattern = Path(tmp) / "frame_%06d.png"
 
             source.write_bytes(file_bytes)
+
+            video_filter = (
+                f"fps={VIDEO_FPS},"
+                f"scale={MAX_VIDEO_SIZE}:{MAX_VIDEO_SIZE}:"
+                "force_original_aspect_ratio=decrease:"
+                "flags=lanczos,"
+                f"pad={MAX_VIDEO_SIZE}:{MAX_VIDEO_SIZE}:"
+                "(ow-iw)/2:(oh-ih)/2:color=black@0"
+            )
 
             command = [
                 "ffmpeg",
@@ -148,231 +144,228 @@ class StickerConverter:
                 "error",
                 "-i",
                 str(source),
-                "-t",
-                "8",
-                "-filter_complex",
-                (
-                    "[0:v]fps=15,scale=512:512:"
-                    "force_original_aspect_ratio=decrease,"
-                    "pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black,"
-                    "split[a][b];"
-                    "[a]palettegen=reserve_transparent=1[p];"
-                    "[b][p]paletteuse=alpha_threshold=128"
-                ),
-                "-loop",
+                "-vf",
+                video_filter,
+                "-vsync",
                 "0",
-                str(target),
+                str(frame_pattern),
             ]
 
             result = subprocess.run(
                 command,
                 capture_output=True,
-                timeout=90,
+                timeout=120,
             )
 
-            if result.returncode != 0 or not target.exists():
-
+            if result.returncode != 0:
                 error = result.stderr.decode(
                     "utf-8",
                     "replace",
-                )[-500:]
+                )[-1000:]
 
                 raise RuntimeError(
-                    f"WEBM conversion failed: {error}"
+                    f"WEBM frame extraction failed: {error}"
                 )
 
-            gif_bytes = target.read_bytes()
-
-            frame_result = subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-v",
-                    "error",
-                    "-i",
-                    str(source),
-                    "-frames:v",
-                    "1",
-                    str(first_frame),
-                ],
-                capture_output=True,
-                timeout=30,
+            frame_paths = sorted(
+                Path(tmp).glob("frame_*.png")
             )
 
-            if frame_result.returncode != 0 or not first_frame.exists():
-                raise RuntimeError("Could not extract WEBM first frame")
+            if not frame_paths:
+                raise RuntimeError("WEBM contains no extractable frames")
 
-            with Image.open(first_frame) as image:
+            frames = []
 
-                lottie_data = self._image_to_lottie(
-                    image.convert("RGBA"),
-                    unique_id,
-                )
+            for frame_path in frame_paths:
+                with Image.open(frame_path) as image:
+                    frames.append(image.convert("RGBA").copy())
 
-        json_bytes = self._json_bytes(lottie_data)
+            durations = [
+                max(20, round(1000 / VIDEO_FPS))
+                for _ in frames
+            ]
 
-        return gif_bytes, json_bytes
+            gif_bytes = self._frames_to_gif(
+                frames,
+                durations,
+            )
 
+            lottie_data = self._frames_to_lottie(
+                frames,
+                durations,
+                unique_id,
+            )
+
+        return gif_bytes, self._json_bytes(lottie_data)
+
+    # --------------------------------------------------
     # GIF creation
+    # --------------------------------------------------
+
     @staticmethod
     def _frames_to_gif(frames, durations):
+        if not frames:
+            raise ValueError("No frames to create GIF")
 
-        converted = []
-
-        for frame in frames:
-
-            rgba = frame.convert("RGBA")
-
-            alpha = rgba.getchannel("A")
-
-            rgb = Image.new(
-                "RGB",
-                rgba.size,
-                (255, 255, 255),
-            )
-
-            rgb.paste(
-                rgba.convert("RGB"),
-                mask=alpha,
-            )
-
-            palette = rgb.quantize(
-                colors=255,
-                method=Image.Quantize.MEDIANCUT,
-            )
-
-            palette.putpalette(
-                palette.getpalette()
-            )
-
-            transparency_mask = alpha.point(
-                lambda value: 255 if value < 128 else 0
-            )
-
-            palette.paste(
-                255,
-                mask=transparency_mask,
-            )
-
-            converted.append(palette)
+        rgba_frames = [
+            frame.convert("RGBA")
+            for frame in frames
+        ]
 
         output = io.BytesIO()
 
-        converted[0].save(
+        rgba_frames[0].save(
             output,
             format="GIF",
             save_all=True,
-            append_images=converted[1:],
-            duration=durations[:len(converted)],
+            append_images=rgba_frames[1:],
+            duration=durations[:len(rgba_frames)],
             loop=0,
             disposal=2,
-            transparency=255,
             optimize=False,
         )
 
-        return output.getvalue()
+        result = output.getvalue()
 
-    # Lottie JSON for raster images
+        if not result:
+            raise RuntimeError("GIF encoding failed")
+
+        return result
+
+    # --------------------------------------------------
+    # Animated raster frames -> Lottie JSON
+    # --------------------------------------------------
+
     @staticmethod
-    def _image_to_lottie(image, unique_id):
+    def _frames_to_lottie(frames, durations, unique_id):
+        if not frames:
+            raise ValueError("No frames for Lottie animation")
 
-        image = image.convert("RGBA")
+        width, height = frames[0].size
 
-        width, height = image.size
-
-        png_buffer = io.BytesIO()
-
-        image.save(
-            png_buffer,
-            format="PNG",
-        )
-
-        encoded = base64.b64encode(
-            png_buffer.getvalue()
-        ).decode("ascii")
-
-        asset_id = "image_" + "".join(
+        safe_id = "".join(
             char
-            for char in unique_id
+            for char in str(unique_id)
             if char.isalnum() or char in "_-"
-        )[:64]
+        )[:48] or "sticker"
+
+        assets = []
+        layers = []
+
+        current_frame = 0
+
+        for index, (frame, duration_ms) in enumerate(
+            zip(frames, durations)
+        ):
+            frame = frame.convert("RGBA")
+
+            if frame.size != (width, height):
+                canvas = Image.new(
+                    "RGBA",
+                    (width, height),
+                    (0, 0, 0, 0),
+                )
+
+                x = (width - frame.width) // 2
+                y = (height - frame.height) // 2
+
+                canvas.alpha_composite(frame, (x, y))
+                frame = canvas
+
+            png_buffer = io.BytesIO()
+            frame.save(png_buffer, format="PNG")
+
+            encoded = base64.b64encode(
+                png_buffer.getvalue()
+            ).decode("ascii")
+
+            asset_id = f"img_{safe_id}_{index}"
+
+            assets.append({
+                "id": asset_id,
+                "w": width,
+                "h": height,
+                "u": "",
+                "p": "data:image/png;base64," + encoded,
+                "e": 1,
+            })
+
+            frame_count = max(
+                1,
+                round((max(20, duration_ms) * FPS) / 1000),
+            )
+
+            next_frame = current_frame + frame_count
+
+            layers.append({
+                "ddd": 0,
+                "ind": index + 1,
+                "ty": 2,
+                "nm": f"{safe_id}_frame_{index}",
+                "refId": asset_id,
+                "sr": 1,
+                "ks": {
+                    "o": {
+                        "a": 0,
+                        "k": 100,
+                    },
+                    "r": {
+                        "a": 0,
+                        "k": 0,
+                    },
+                    "p": {
+                        "a": 0,
+                        "k": [
+                            width / 2,
+                            height / 2,
+                            0,
+                        ],
+                    },
+                    "a": {
+                        "a": 0,
+                        "k": [
+                            width / 2,
+                            height / 2,
+                            0,
+                        ],
+                    },
+                    "s": {
+                        "a": 0,
+                        "k": [
+                            100,
+                            100,
+                            100,
+                        ],
+                    },
+                },
+                "ip": current_frame,
+                "op": next_frame,
+                "st": 0,
+                "bm": 0,
+            })
+
+            current_frame = next_frame
 
         return {
             "v": "5.7.4",
-            "fr": 30,
+            "fr": FPS,
             "ip": 0,
-            "op": 30,
+            "op": current_frame,
             "w": width,
             "h": height,
-            "nm": unique_id,
+            "nm": str(unique_id),
             "ddd": 0,
-            "assets": [
-                {
-                    "id": asset_id,
-                    "w": width,
-                    "h": height,
-                    "u": "",
-                    "p": (
-                        "data:image/png;base64,"
-                        + encoded
-                    ),
-                    "e": 1,
-                }
-            ],
-            "layers": [
-                {
-                    "ddd": 0,
-                    "ind": 1,
-                    "ty": 2,
-                    "nm": unique_id,
-                    "refId": asset_id,
-                    "sr": 1,
-                    "ks": {
-                        "o": {
-                            "a": 0,
-                            "k": 100,
-                        },
-                        "r": {
-                            "a": 0,
-                            "k": 0,
-                        },
-                        "p": {
-                            "a": 0,
-                            "k": [
-                                width / 2,
-                                height / 2,
-                                0,
-                            ],
-                        },
-                        "a": {
-                            "a": 0,
-                            "k": [
-                                width / 2,
-                                height / 2,
-                                0,
-                            ],
-                        },
-                        "s": {
-                            "a": 0,
-                            "k": [
-                                100,
-                                100,
-                                100,
-                            ],
-                        },
-                    },
-                    "ip": 0,
-                    "op": 30,
-                    "st": 0,
-                    "bm": 0,
-                }
-            ],
+            "assets": assets,
+            "layers": layers,
             "markers": [],
         }
 
+    # --------------------------------------------------
+    # JSON serialization
+    # --------------------------------------------------
+
     @staticmethod
     def _json_bytes(data):
-
         return json.dumps(
             data,
             ensure_ascii=False,
