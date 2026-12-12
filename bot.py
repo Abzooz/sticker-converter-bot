@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import time
 import zipfile
 
 from datetime import datetime, timezone
@@ -237,15 +238,33 @@ async def convert_one(session, sticker, index, semaphore):
             else:
                 extension = "webp"
 
-            gif_data, json_data = await asyncio.to_thread(
-                converter.convert,
-                file_bytes,
+            started_at = time.monotonic()
+
+            log.info(
+                "Converting sticker %s (%s)",
+                index,
                 extension,
-                unique_id,
+            )
+
+            gif_data, json_data = await asyncio.wait_for(
+                asyncio.to_thread(
+                    converter.convert,
+                    file_bytes,
+                    extension,
+                    unique_id,
+                ),
+                timeout=180,
             )
 
             if not gif_data or not json_data:
                 raise ValueError("Converter returned empty output")
+
+            log.info(
+                "Converted sticker %s (%s) in %.1fs",
+                index,
+                extension,
+                time.monotonic() - started_at,
+            )
 
             return (
                 index,
@@ -352,6 +371,13 @@ async def process_pack(chat_id, job):
                         successful += 1
                     else:
                         failed += 1
+
+                    log.info(
+                        "Sticker %s/%s finished: %s",
+                        result[0],
+                        total,
+                        "ok" if result[2] is not None else "failed",
+                    )
 
                     if completed % 5 == 0 or completed == total:
                         try:
@@ -722,6 +748,9 @@ async def again_callback(callback: types.CallbackQuery):
 # HEALTH SERVER (for PaaS health checks)
 # --------------------------------------------------
 
+_health_task = None
+
+
 async def _run_health_server():
     try:
         from aiohttp import web
@@ -760,7 +789,8 @@ async def main():
         MAX_STICKERS,
     )
 
-    asyncio.create_task(_run_health_server())
+    global _health_task
+    _health_task = asyncio.create_task(_run_health_server())
 
     await dp.start_polling(bot)
 
